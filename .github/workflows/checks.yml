@@ -25,6 +25,8 @@ jobs:
         run: |
           node --check static/js/charts.js
           node --check static/js/app_static.js
+      - name: Unit tests for shared observatory definitions
+        run: python scripts/test_observatory_definitions.py
       - name: Exact-identity contract checks on static data
         run: python scripts/check_static_contract.py
       - name: Partner chart display regressions
