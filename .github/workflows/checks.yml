@@ -27,6 +27,8 @@ jobs:
           node --check static/js/app_static.js
       - name: Unit tests for shared observatory definitions
         run: python scripts/test_observatory_definitions.py
+      - name: Unit tests for the IMF WEO extractor (offline)
+        run: python scripts/test_imf_weo_extract.py
       - name: Exact-identity contract checks on static data
         run: python scripts/check_static_contract.py
       - name: Partner chart display regressions

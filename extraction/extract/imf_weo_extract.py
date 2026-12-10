@@ -123,6 +123,31 @@ class WeoRequestError(Exception):
     """Raised when an IMF WEO request fails."""
 
 
+# HTTP statuses worth retrying: rate limiting and server-side failures.
+# Other 4xx responses (bad key, unknown indicator) fail the same way on retry.
+RETRYABLE_HTTP_STATUSES = {408, 429, 500, 502, 503, 504}
+
+# SDMX payloads mark missing observations in more than one way.
+MISSING_OBS_VALUES = {"", "nan", "na", "n/a", "--"}
+
+
+def is_retryable(exc: Exception) -> bool:
+    """Return True for errors that a later attempt could plausibly fix."""
+    if isinstance(exc, urllib.error.HTTPError):
+        return exc.code in RETRYABLE_HTTP_STATUSES
+    return isinstance(exc, (urllib.error.URLError, TimeoutError, ConnectionError))
+
+
+def parse_obs_value(raw_value: str | None) -> float | None:
+    """Convert an SDMX OBS_VALUE to float, mapping missing markers to None.
+
+    Returning None (not float('nan')) keeps the JSONL output valid JSON.
+    """
+    if raw_value is None or raw_value.strip().lower() in MISSING_OBS_VALUES:
+        return None
+    return float(raw_value)
+
+
 def ssl_context() -> ssl.SSLContext:
     if certifi is not None:
         return ssl.create_default_context(cafile=certifi.where())
@@ -187,7 +212,9 @@ def fetch_weo_xml(
         try:
             with urllib.request.urlopen(req, timeout=180, context=SSL_CTX) as response:
                 return response.read().decode("utf-8")
-        except (urllib.error.HTTPError, urllib.error.URLError) as exc:
+        except (urllib.error.URLError, TimeoutError, ConnectionError) as exc:
+            if not is_retryable(exc):
+                raise WeoRequestError(f"{indicator_code}: request failed without retry: {exc}") from exc
             if attempt < max_retries:
                 wait = 10 * attempt
                 print(f"  {indicator_code}: request failed ({type(exc).__name__}); retrying in {wait}s")
@@ -229,7 +256,7 @@ def parse_weo_xml(xml_text: str) -> list[dict[str, Any]]:
                 "topic": indicator["topic"],
                 "unit": indicator["unit"],
                 "year": int(obs.attrib["TIME_PERIOD"]),
-                "value": float(raw_value) if raw_value not in (None, "") else None,
+                "value": parse_obs_value(raw_value),
                 "scale": attrs.get("SCALE"),
                 "decimals_displayed": attrs.get("DECIMALS_DISPLAYED"),
                 "country_update_date": attrs.get("COUNTRY_UPDATE_DATE"),
@@ -242,6 +269,12 @@ def parse_weo_xml(xml_text: str) -> list[dict[str, Any]]:
 
 def main() -> int:
     args = parse_args()
+    if args.start_year > args.end_year:
+        raise WeoRequestError(
+            f"--start-year ({args.start_year}) must not be after --end-year ({args.end_year})"
+        )
+    if args.max_retries < 1:
+        raise WeoRequestError("--max-retries must be at least 1")
     countries = selected_countries(args)
     output_path = Path(args.out)
     output_path.parent.mkdir(parents=True, exist_ok=True)
