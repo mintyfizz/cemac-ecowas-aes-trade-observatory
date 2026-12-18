@@ -18,11 +18,13 @@ from __future__ import annotations
 
 import argparse
 import json
+import math
 import re
 import ssl
 import sys
 import time
 import unicodedata
+import urllib.error
 import urllib.request
 import xml.etree.ElementTree as ET
 from datetime import datetime, timezone
@@ -148,10 +150,35 @@ def selected_countries(args: argparse.Namespace) -> set[str]:
     return countries
 
 
-def http_get(url: str) -> bytes:
+# HTTP statuses worth retrying: rate limiting and server-side failures.
+# Other 4xx responses (moved/removed file) fail the same way on retry.
+RETRYABLE_HTTP_STATUSES = {408, 429, 500, 502, 503, 504}
+
+
+def is_retryable(exc: Exception) -> bool:
+    """Return True for errors that a later attempt could plausibly fix."""
+    if isinstance(exc, urllib.error.HTTPError):
+        return exc.code in RETRYABLE_HTTP_STATUSES
+    return isinstance(exc, (urllib.error.URLError, TimeoutError, ConnectionError))
+
+
+def http_get(url: str, max_retries: int = 3, retry_delay: float = 10.0) -> bytes:
+    """GET a URL, retrying transient failures with a linear backoff."""
     req = urllib.request.Request(url, headers={"User-Agent": "Mozilla/5.0"})
-    with urllib.request.urlopen(req, timeout=90, context=SSL_CTX) as response:
-        return response.read()
+    for attempt in range(1, max_retries + 1):
+        try:
+            with urllib.request.urlopen(req, timeout=90, context=SSL_CTX) as response:
+                return response.read()
+        except (urllib.error.URLError, TimeoutError, ConnectionError) as exc:
+            if not is_retryable(exc):
+                raise FsiExtractError(f"{url}: request failed without retry: {exc}") from exc
+            if attempt < max_retries:
+                wait = retry_delay * attempt
+                print(f"  request failed ({type(exc).__name__}); retrying in {wait:g}s", file=sys.stderr)
+                time.sleep(wait)
+                continue
+            raise FsiExtractError(f"{url}: request failed after {max_retries} attempts: {exc}") from exc
+    raise FsiExtractError(f"{url}: max_retries must be at least 1")
 
 
 def discover_downloads() -> dict[int, str]:
@@ -243,12 +270,18 @@ class PathBytes:
 
 
 def parse_float(value: Any) -> float | None:
+    """Parse a cell as float; blanks, text and NaN/inf become None.
+
+    Rejecting non-finite values keeps the JSONL output strict JSON
+    (json.dumps would otherwise emit bare NaN/Infinity tokens).
+    """
     if value in (None, ""):
         return None
     try:
-        return float(value)
+        number = float(value)
     except (TypeError, ValueError):
         return None
+    return number if math.isfinite(number) else None
 
 
 def parse_rank(value: Any) -> int | None:
@@ -334,6 +367,10 @@ def parse_year_file(year: int, url: str, wanted_iso3: set[str]) -> list[dict[str
 
 def main() -> int:
     args = parse_args()
+    if args.start_year > args.end_year:
+        raise FsiExtractError(
+            f"--start-year ({args.start_year}) must not be after --end-year ({args.end_year})"
+        )
     wanted_iso3 = selected_countries(args)
     downloads = discover_downloads()
     requested_years = set(range(args.start_year, args.end_year + 1))
@@ -360,6 +397,14 @@ def main() -> int:
         countries = {record["country_iso3"] for record in records}
         print(f"  {year}: {len(records):,} rows, {len(countries)} project countries")
         time.sleep(args.sleep_seconds)
+
+    if not all_records:
+        # Usually means the published country names changed and no longer
+        # match COUNTRY_NAME_TO_ISO3; fail loudly rather than write an empty file.
+        raise FsiExtractError(
+            "No FSI rows matched the selected countries; check COUNTRY_NAME_TO_ISO3 "
+            "against the country names in the downloaded files."
+        )
 
     with output_path.open("w", encoding="utf-8") as out:
         for record in all_records:

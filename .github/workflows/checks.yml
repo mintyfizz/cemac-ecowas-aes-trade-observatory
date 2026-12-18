@@ -29,6 +29,8 @@ jobs:
         run: python scripts/test_observatory_definitions.py
       - name: Unit tests for the IMF WEO extractor (offline)
         run: python scripts/test_imf_weo_extract.py
+      - name: Unit tests for the FSI extractor (offline)
+        run: python scripts/test_fsi_extract.py
       - name: Exact-identity contract checks on static data
         run: python scripts/check_static_contract.py
       - name: Partner chart display regressions
