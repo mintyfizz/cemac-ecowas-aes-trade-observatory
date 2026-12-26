@@ -105,7 +105,7 @@ def load_dotenv() -> None:
         os.environ.setdefault(key, value)
 
 
-def parse_args() -> argparse.Namespace:
+def parse_args(argv: list[str] | None = None) -> argparse.Namespace:
     parser = argparse.ArgumentParser(
         description="Extract ACLED event rows locally for Databricks ingestion."
     )
@@ -119,7 +119,19 @@ def parse_args() -> argparse.Namespace:
     parser.add_argument("--max-pages-per-country-year", type=int, default=50)
     parser.add_argument("--sleep-seconds", type=float, default=0.25)
     parser.add_argument("--max-retries", type=int, default=3)
-    return parser.parse_args()
+    args = parser.parse_args(argv)
+    if args.start_year > args.end_year:
+        parser.error("--start-year must be <= --end-year")
+    if args.limit < 1:
+        # A non-positive limit never satisfies the "short page" stop condition.
+        parser.error("--limit must be at least 1")
+    if args.max_pages_per_country_year < 1:
+        parser.error("--max-pages-per-country-year must be at least 1")
+    if args.max_retries < 1:
+        parser.error("--max-retries must be at least 1")
+    if args.sleep_seconds < 0:
+        parser.error("--sleep-seconds must be >= 0")
+    return args
 
 
 def credentials() -> tuple[str, str]:
@@ -195,7 +207,30 @@ def get_access_token(username: str, password: str) -> str:
             f"ACLED OAuth failed with HTTP {exc.code}. Check your email/password, "
             f"account activation, and ACLED API permission.{detail}"
         ) from exc
-    return str(payload["access_token"])
+    except (urllib.error.URLError, TimeoutError, ConnectionError, json.JSONDecodeError) as exc:
+        raise AcledRequestError(f"ACLED OAuth request failed: {exc}") from exc
+    token = payload.get("access_token") if isinstance(payload, dict) else None
+    if not token:
+        raise AcledRequestError("ACLED OAuth response did not include an access_token.")
+    return str(token)
+
+
+RETRYABLE_HTTP_STATUSES = frozenset({429, 500, 502, 503, 504})
+
+
+def is_retryable(exc: Exception) -> bool:
+    """Return True for errors that a later attempt could plausibly fix.
+
+    Read timeouts and dropped connections surface as TimeoutError /
+    ConnectionError rather than URLError, and a connection cut mid-body
+    leaves truncated JSON, so all of those count as transient.
+    """
+    if isinstance(exc, urllib.error.HTTPError):
+        return exc.code in RETRYABLE_HTTP_STATUSES
+    return isinstance(
+        exc,
+        (urllib.error.URLError, TimeoutError, ConnectionError, json.JSONDecodeError),
+    )
 
 
 def acled_get(
@@ -203,7 +238,10 @@ def acled_get(
     access_token: str,
     *,
     max_retries: int,
+    retry_delay: float = 10.0,
 ) -> dict[str, Any]:
+    if max_retries < 1:
+        raise AcledRequestError("max_retries must be at least 1")
     query = urllib.parse.urlencode(params)
     url = f"{ACLED_READ_URL}?{query}"
     headers = {
@@ -214,23 +252,42 @@ def acled_get(
     for attempt in range(1, max_retries + 1):
         try:
             payload = request_json(url, headers=headers, timeout=180)
-            if int(payload.get("status", 200)) != 200:
-                raise AcledRequestError(f"ACLED payload status {payload.get('status')}")
-            return payload
-        except urllib.error.HTTPError as exc:
-            if exc.code in (429, 500, 502, 503, 504) and attempt < max_retries:
-                wait = 10 * attempt
-                print(f"    HTTP {exc.code}; retrying in {wait}s")
+        except (
+            urllib.error.URLError,
+            TimeoutError,
+            ConnectionError,
+            json.JSONDecodeError,
+        ) as exc:
+            if isinstance(exc, urllib.error.HTTPError):
+                detail = f"HTTP {exc.code}"
+            elif isinstance(exc, urllib.error.URLError):
+                detail = f"network error: {exc.reason}"
+            else:
+                detail = f"{type(exc).__name__}: {exc}"
+            if is_retryable(exc) and attempt < max_retries:
+                wait = retry_delay * attempt
+                print(f"    {detail}; retrying in {wait:g}s")
                 time.sleep(wait)
                 continue
-            raise AcledRequestError(f"ACLED request failed with HTTP {exc.code}") from exc
-        except urllib.error.URLError as exc:
-            if attempt < max_retries:
-                wait = 10 * attempt
-                print(f"    Network error; retrying in {wait}s")
-                time.sleep(wait)
-                continue
-            raise AcledRequestError(f"ACLED network error: {exc.reason}") from exc
+            raise AcledRequestError(f"ACLED request failed ({detail})") from exc
+
+        if not isinstance(payload, dict):
+            raise AcledRequestError(
+                f"ACLED returned {type(payload).__name__}, expected a JSON object"
+            )
+        status = payload.get("status", 200)
+        try:
+            status_code = int(status)
+        except (TypeError, ValueError):
+            status_code = -1
+        if status_code != 200:
+            raise AcledRequestError(f"ACLED payload status {status!r}")
+        data = payload.get("data")
+        if data is not None and not isinstance(data, list):
+            raise AcledRequestError(
+                f"ACLED 'data' field is {type(data).__name__}, expected a list"
+            )
+        return payload
     raise AcledRequestError("ACLED request failed after retries")
 
 
@@ -278,8 +335,7 @@ def selected_countries(args: argparse.Namespace) -> list[dict[str, str]]:
     return countries
 
 
-def main() -> int:
-    args = parse_args()
+def run(args: argparse.Namespace) -> int:
     countries = selected_countries(args)
     token = env_access_token()
     if token:
@@ -306,13 +362,14 @@ def main() -> int:
         if done:
             print(f"Resuming: {len(done)} country-year pair(s) already written.")
 
-    failures = 0
+    failures = written = skipped = 0
     total_pairs = len(countries) * (args.end_year - args.start_year + 1)
     with output_path.open("a", encoding="utf-8") as out:
         for country in countries:
             print(f"Reporter {country['iso3']} ({country['name']}):")
             for year in range(args.start_year, args.end_year + 1):
                 if (country["iso3"], year) in done:
+                    skipped += 1
                     continue
                 try:
                     rows = fetch_country_year(country, year, token, args)
@@ -333,15 +390,26 @@ def main() -> int:
                 }
                 out.write(json.dumps(record, ensure_ascii=False) + "\n")
                 out.flush()
+                written += 1
                 print(f"  OK {country['iso3']} {year}: {len(rows):,} rows")
                 time.sleep(args.sleep_seconds)
 
-    written_pairs = total_pairs - failures
-    print(f"\nWrote {output_path} ({written_pairs}/{total_pairs} pairs attempted)")
+    print(
+        f"\nWrote {output_path}: {written} new, {skipped} resumed, "
+        f"{failures} failed of {total_pairs} country-year pair(s)"
+    )
     if failures:
         print(f"{failures} country-year request(s) failed.", file=sys.stderr)
         return 1
     return 0
+
+
+def main(argv: list[str] | None = None) -> int:
+    try:
+        return run(parse_args(argv))
+    except AcledRequestError as exc:
+        print(f"ERROR: {exc}", file=sys.stderr)
+        return 1
 
 
 if __name__ == "__main__":
